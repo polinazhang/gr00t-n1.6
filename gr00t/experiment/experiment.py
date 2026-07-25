@@ -164,6 +164,8 @@ def run(config: Config):
         wandb.init(
             project=config.training.wandb_project,
             name=experiment_name,
+            id=experiment_name,
+            resume="allow",
             config=config_dict,
             tags=[config.data.mode],
         )

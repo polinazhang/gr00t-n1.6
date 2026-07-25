@@ -175,6 +175,16 @@ def compute_eval_accuracy(
         return {}
 
 
+def _get_lr_scheduler_max_steps() -> int | None:
+    raw = os.environ.get("LR_SCHEDULER_MAX_STEPS")
+    if raw is None or raw == "":
+        return None
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"LR_SCHEDULER_MAX_STEPS must be positive, got {value}")
+    return value
+
+
 class Gr00tTrainer(Trainer):
     """Trainer that bypasses torch dataloader and makes data collator async."""
 
@@ -190,10 +200,25 @@ class Gr00tTrainer(Trainer):
         """
         self.action_offset = kwargs.pop("action_offset", None)
         self.multiprocessing_context = kwargs.pop("multiprocessing_context", "fork")
+        self.lr_scheduler_max_steps = _get_lr_scheduler_max_steps()
         super().__init__(
             *args,
             **kwargs,
             # compute_metrics=partial(compute_eval_accuracy, action_offset=self.action_offset),
+        )
+
+    def create_scheduler(self, num_training_steps: int, optimizer=None):
+        scheduler_steps = self.lr_scheduler_max_steps or num_training_steps
+        if self.lr_scheduler_max_steps is not None:
+            logging.info(
+                "Using LR scheduler horizon from LR_SCHEDULER_MAX_STEPS=%s "
+                "instead of Trainer num_training_steps=%s",
+                scheduler_steps,
+                num_training_steps,
+            )
+        return super().create_scheduler(
+            num_training_steps=scheduler_steps,
+            optimizer=optimizer,
         )
 
     def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
@@ -231,7 +256,8 @@ class Gr00tTrainer(Trainer):
             "batch_size": self._train_batch_size,
             "collate_fn": data_collator,
             "num_workers": self.args.dataloader_num_workers,
-            "pin_memory": self.args.dataloader_pin_memory,
+            # "pin_memory": self.args.dataloader_pin_memory,
+            "pin_memory": False, # pin memory breaks processes on delta AI
             "persistent_workers": persistent_workers,
         }
 
