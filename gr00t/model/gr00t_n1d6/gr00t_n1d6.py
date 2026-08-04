@@ -388,6 +388,63 @@ class Gr00tN1d6ActionHead(nn.Module):
             backbone_output=backbone_output,
         )
 
+    def static_denoise_step(
+        self,
+        backbone_output: BatchFeature,
+        state_features: torch.Tensor,
+        actions: torch.Tensor,
+        step_idx: int,
+        embodiment_id: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Static-inference helper (additive; not used by forward/get_action).
+
+        One iteration of the get_action_with_features denoising loop body:
+        given the current latent `actions` at inference step `step_idx`, returns
+        the predicted velocity. NOT decorated with no_grad, so gradients can flow
+        through the backbone features when called outside a no_grad context.
+        """
+        vl_embeds = backbone_output.backbone_features
+        batch_size = vl_embeds.shape[0]
+        device = vl_embeds.device
+
+        t_cont = step_idx / float(self.num_inference_timesteps)  # e.g. 0, 1/N, 2/N, ...
+        t_discretized = int(t_cont * self.num_timestep_buckets)
+
+        # Embed noised action trajectory.
+        timesteps_tensor = torch.full(
+            size=(batch_size,), fill_value=t_discretized, device=device
+        )
+        action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
+        # Add position embedding.
+        if self.config.add_pos_embed:
+            pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
+            pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
+            action_features = action_features + pos_embs
+
+        # Join vision, language, state and action embedding along sequence dimension.
+        sa_embs = torch.cat((state_features, action_features), dim=1)
+
+        # Run model forward.
+        if self.config.use_alternate_vl_dit:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timesteps_tensor,
+                image_mask=backbone_output.image_mask,
+                backbone_attention_mask=backbone_output.backbone_attention_mask,
+            )
+        else:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timesteps_tensor,
+            )
+        pred = self.action_decoder(model_output, embodiment_id)
+
+        pred_velocity = pred[:, -self.action_horizon :]
+        return pred_velocity
+
     @property
     def device(self):
         return next(iter(self.parameters())).device
@@ -524,6 +581,134 @@ class Gr00tN1d6(PreTrainedModel):
         action_outputs = self.action_head.get_action(backbone_outputs, action_inputs)
 
         return action_outputs
+
+    def static_inference(
+        self,
+        inputs: dict,
+        num_inference_steps: int | None = None,
+        compute_gradnorm: bool = True,
+    ) -> dict:
+        """
+        Static inference (analysis-only; additive method, not used by forward/get_action).
+
+        Given one demonstration frame (batch size 1, inputs must contain the padded
+        ground-truth `action` and `action_mask`, i.e. processed with the action
+        modality included), runs the standard 4-step flow-matching denoising loop
+        starting from a single noise tensor drawn exactly like
+        get_action_with_features, and compares the per-step velocity predictions
+        against the ground-truth target u = gt_action - noise.
+
+        Returns a dict of CPU tensors / floats:
+            - "u": [B, H, D] prediction target (gt_action - noise), float32 on CPU
+            - "v": list of num_steps tensors [B, H, D], velocity prediction per step
+            - "final_loss": list of num_steps floats, masked MSE(v_n, u) per step,
+              same masked-MSE semantics as the training loss
+            - "cosine": list of num_steps floats, cosine between -v_n and u over the
+              valid (masked) elements only
+            - "gradnorm_vision": list of num_steps floats, ||grad_{h_v} L_n||_2 where
+              h_v is the vision embedding (image encoder + projector output, before
+              the language model); NaN if compute_gradnorm=False
+            - "action_mask": [B, H, D] mask on CPU
+        """
+        backbone_inputs, action_inputs = self.prepare_input(inputs)
+
+        assert "action" in action_inputs, "static_inference requires ground-truth actions"
+        assert "action_mask" in action_inputs, "static_inference requires action_mask"
+        gt_action = action_inputs.action  # [B, max_action_horizon, max_action_dim]
+        action_mask = action_inputs.action_mask
+        embodiment_id = action_inputs.embodiment_id
+
+        head = self.action_head
+        num_steps = (
+            num_inference_steps
+            if num_inference_steps is not None
+            else head.num_inference_timesteps
+        )
+        dt = 1.0 / num_steps
+        eps = 1e-6
+
+        # ---- Pass 1: standard denoising loop under no_grad ----
+        with torch.no_grad():
+            backbone_outputs = self.backbone(backbone_inputs)
+            # process_backbone_output mutates the dict in place; this dict is fresh
+            # from the backbone call above, so this is safe.
+            backbone_outputs = head.process_backbone_output(backbone_outputs)
+            vl_embeds = backbone_outputs.backbone_features
+            state_features = head.state_encoder(action_inputs.state, embodiment_id)
+
+            # Generate noise ONCE, exactly like get_action_with_features, and reuse
+            # the same tensor as the t=0 latent for all steps and computations.
+            batch_size = vl_embeds.shape[0]
+            noise = torch.randn(
+                size=(batch_size, head.config.action_horizon, head.action_dim),
+                dtype=vl_embeds.dtype,
+                device=vl_embeds.device,
+            )
+
+            u = gt_action - noise
+            latents = noise.clone()
+
+            v_list = []
+            latent_list = []
+            final_loss_list = []
+            cosine_list = []
+            for n in range(num_steps):
+                v_n = head.static_denoise_step(
+                    backbone_outputs, state_features, latents, n, embodiment_id
+                )
+                latent_list.append(latents.clone())
+                # Masked MSE, same semantics as the training loss.
+                loss_n = ((v_n - u) ** 2 * action_mask).sum() / (action_mask.sum() + eps)
+                # Cosine between v_n and u over valid (masked) elements only,
+                # pooling all valid elements into one average. The reference doc
+                # defines cosine as <v_t, u_t> with u_t = eps - A* and prescribes
+                # using -v_t because gr00t predicts v = A* - eps; since our stored
+                # u = A* - eps is already -u_t, the consistent pairing here is
+                # cos(v_n, u) == cos(-v_n, u_t), which is +1 for a perfect
+                # prediction.
+                v_masked = v_n * action_mask
+                u_masked = u * action_mask
+                cosine_n = (v_masked * u_masked).sum() / (
+                    v_masked.norm() * u_masked.norm() + eps
+                )
+                v_list.append(v_n.detach())
+                final_loss_list.append(float(loss_n))
+                cosine_list.append(float(cosine_n))
+                latents = latents + dt * v_n
+
+        # ---- Pass 2: vision grad norm per step (grad through h_v) ----
+        if compute_gradnorm:
+            # h_v computed under no_grad and detached; the gradient target is the
+            # additive delta, which equals dL/dh_v at delta=0.
+            with torch.no_grad():
+                h_v = self.backbone.extract_vision_embeddings(backbone_inputs)
+            h_v = h_v.detach()
+
+            gradnorm_list = []
+            for n in range(num_steps):
+                delta = torch.zeros_like(h_v).requires_grad_(True)
+                backbone_outputs_n = self.backbone.forward_with_vision_embeds(
+                    backbone_inputs, h_v + delta
+                )
+                backbone_outputs_n = head.process_backbone_output(backbone_outputs_n)
+                state_features_n = head.state_encoder(action_inputs.state, embodiment_id)
+                v_n = head.static_denoise_step(
+                    backbone_outputs_n, state_features_n, latent_list[n], n, embodiment_id
+                )
+                loss_n = ((v_n - u) ** 2 * action_mask).sum() / (action_mask.sum() + eps)
+                g = torch.autograd.grad(loss_n, delta)[0]
+                gradnorm_list.append(float(g.float().norm(p=2)))
+        else:
+            gradnorm_list = [float("nan")] * num_steps
+
+        return {
+            "u": u.detach().float().cpu(),
+            "v": [v.float().cpu() for v in v_list],
+            "final_loss": final_loss_list,
+            "cosine": cosine_list,
+            "gradnorm_vision": gradnorm_list,
+            "action_mask": action_mask.detach().cpu(),
+        }
 
     @property
     def device(self):

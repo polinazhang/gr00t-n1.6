@@ -118,3 +118,69 @@ class EagleBackbone(torch.nn.Module):
                 "image_mask": image_mask,
             }
         )  # [B, T2, hidden_size]
+
+    def extract_vision_embeddings(self, vl_input: BatchFeature) -> torch.Tensor:
+        """
+        Static-inference helper (additive; not used by forward).
+
+        Returns h_v: the vision embeddings after the image encoder + projector
+        (vision tower + pixel shuffle + mlp1), i.e. the image-embedding tokens in
+        the LLM embedding space, before the language model. Shape [num_img_tokens, C].
+        No image_flags are passed, matching the training/inference forward path.
+        """
+        return self.model.extract_feature(vl_input["pixel_values"])
+
+    def forward_with_vision_embeds(
+        self, vl_input: BatchFeature, vision_embeds: torch.Tensor
+    ) -> BatchFeature:
+        """
+        Static-inference helper (additive; not used by forward).
+
+        Identical to forward(), except the provided `vision_embeds` are used in
+        place of extract_feature(pixel_values) output. This replicates the
+        embedding-scatter + language_model path of Eagle3_VLModel.forward exactly,
+        so gradients can flow into `vision_embeds` (e.g. via an additive delta).
+        """
+        keys_to_use = ["input_ids", "attention_mask", "pixel_values"]
+        vl_input = {k: vl_input[k] for k in keys_to_use}
+        input_ids = vl_input["input_ids"]
+        attention_mask = vl_input["attention_mask"]
+
+        input_embeds = self.model.language_model.get_input_embeddings()(input_ids)
+
+        B, N, C = input_embeds.shape
+        input_embeds = input_embeds.reshape(B * N, C)
+
+        flat_input_ids = input_ids.reshape(B * N)
+        selected = flat_input_ids == self.model.config.image_token_index
+        try:
+            input_embeds[selected] = input_embeds[selected] * 0.0 + vision_embeds
+        except Exception as e:
+            print(
+                f"warning: {e}, input_embeds[selected].shape={input_embeds[selected].shape}, "
+                f"vision_embeds.shape={vision_embeds.shape}"
+            )
+            n_token = selected.sum()
+            input_embeds[selected] = input_embeds[selected] * 0.0 + vision_embeds[:n_token]
+
+        input_embeds = input_embeds.reshape(B, N, C)
+
+        outputs = self.model.language_model(
+            inputs_embeds=input_embeds,
+            attention_mask=attention_mask,
+            position_ids=None,
+            past_key_values=None,
+            use_cache=None,
+            output_attentions=None,
+            output_hidden_states=True,
+        )
+        outputs = outputs["hidden_states"][-1]
+        image_mask = input_ids == self.model.config.image_token_index
+        attention_mask = attention_mask == 1
+        return BatchFeature(
+            data={
+                "backbone_features": outputs,
+                "backbone_attention_mask": attention_mask,
+                "image_mask": image_mask,
+            }
+        )  # [B, T2, hidden_size]
