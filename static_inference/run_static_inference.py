@@ -51,6 +51,7 @@ DEFAULT_OUTPUT_ROOT = Path("/coc/testnvme/xzhang3205/static/gr00t")
 EMBODIMENT_TAG = EmbodimentTag.ROBOCASA_PANDA_OMRON
 NUM_DENOISE_STEPS = 4  # gr00t default num_inference_timesteps
 ACTION_HORIZON = 16  # real action horizon (robocasa action delta indices 0..15)
+ROBOCASA_ARM_GRIPPER_DIM = 7
 
 
 def parse_args():
@@ -83,6 +84,7 @@ def build_frame_inputs(policy, data_point):
     processed = policy.processor(messages)
     collated = policy.collate_fn([processed])
     collated = _rec_to_dtype(collated, dtype=torch.bfloat16)
+    collated["inputs"]["action_mask"][..., ROBOCASA_ARM_GRIPPER_DIM:] = 0
     return collated
 
 

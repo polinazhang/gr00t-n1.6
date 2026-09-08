@@ -28,4 +28,5 @@ export LD_LIBRARY_PATH="/usr/local/cuda-12.4/lib64:/usr/lib/x86_64-linux-gnu:/li
 mkdir -p "${OUTPUT_DIR}" "${TMPDIR}"
 "${GR00T_ROOT}/.venv/bin/python" "${GR00T_ROOT}/static_inference/run_droid_static_inference.py" \
   --manifest "${MANIFEST}" --trajectory-index "${TRAJECTORY_INDEX}" \
+  --checkpoint "${REPO_ROOT}/checkpoints/gr00t/gr00t-n1.6-droid" \
   --output-dir "${OUTPUT_DIR}" --save-meta ${EXTRA_ARGS:-}
